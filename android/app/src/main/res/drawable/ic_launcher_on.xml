@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kampüs360 logosu (lib/ortak/kampus360_logo.dart ile aynı ölçüler) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="4090"
+    android:viewportHeight="4090">
+    <group android:translateX="1080.0" android:translateY="1083.0">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M416.82 520A555 320 0 1 1 1513.18 520L1519.01 520A584 392 0 0 0 410.99 520ZM500.19 688A471 297 0 1 1 1429.81 688L1431.82 688A484 337 0 0 0 498.18 688ZM571.42 833A400 262 0 1 1 1360.58 833L1361.59 833A407 285 0 0 0 570.41 833ZM700 1780V847A42 42 0 0 1 784 847V1780ZM840 1780V768A42 42 0 0 1 924 768V1780ZM1000 1780V762A42 42 0 0 1 1084 762V1780ZM1148 1780V823.5A41.5 41.5 0 0 1 1231 823.5V1780Z" />
+    </group>
+</vector>
