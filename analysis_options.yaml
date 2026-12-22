@@ -1,0 +1,17 @@
+# flutter analyze komutunun kullandığı kod kontrol ayarları.
+# Flutter'ın önerdiği standart kurallar kullanılıyor.
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+  errors:
+    # Flutter 3.47 ve sonrası "package:flutter/material.dart" yerine
+    # "material_ui" paketini öneriyor ve eski içe aktarmayı "deprecated" diye işaretliyor.
+    # Proje, öğretmenin bilgisayarındaki daha eski Flutter sürümlerinde de
+    # çalışabilsin diye bilerek klasik "package:flutter/material.dart" kullanıyor.
+    # Bu yüzden sadece bu uyarıyı kapattık; diğer bütün kurallar açık.
+    deprecated_member_use: ignore

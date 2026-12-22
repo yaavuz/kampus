@@ -1,0 +1,1346 @@
+rules_version = '2';
+
+// Kampüs360 Firestore güvenlik kuralları
+// Kurallar sunucuda çalışır: uygulamadaki kontroller atlatılsa bile veriyi korur.
+// Burada açıkça izin verilmeyen her okuma/yazma reddedilir.
+// Modüller veritabanına taşındıkça kendi koleksiyonlarının kuralı eklenir.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function girisYapmis() {
+      return request.auth != null;
+    }
+
+    function kendisi(uid) {
+      return girisYapmis() && request.auth.uid == uid;
+    }
+
+    // Yönetimin askıya almadığı hesap. Askı yalnızca uygulamada değil sunucuda da geçerlidir.
+    function aktifHesap() {
+      return girisYapmis()
+        && !exists(/databases/$(database)/documents/askidakiler/$(request.auth.uid));
+    }
+
+    // E-postasının sahibi olduğunu kanıtlamış hesap. Deneme hesaplarının gerçek posta kutusu
+    // yok; altısı da zaten kayıtlı olduğundan bu adresleri başkası alamaz.
+    function epostasiGuvenilir() {
+      return request.auth.token.email_verified == true || denemeHesabi();
+    }
+    function denemeHesabi() {
+      return request.auth.token.email in ['ogrenci@kampus360.edu.tr', 'yonetici@kampus360.edu.tr',
+            'admin@kampus360.edu.tr', 'elif@kampus360.edu.tr', 'can@kampus360.edu.tr',
+            'ayse@kampus360.edu.tr'];
+    }
+
+    function adminMi() {
+      return girisYapmis()
+        && get(/databases/$(database)/documents/yoneticiler/$(request.auth.uid)).data.rol == 'Admin';
+    }
+
+    // Profil belgesinde bulunabilecek alanlar (lib/ortak/kimlik_servisi.dart: profilAlanlari).
+    // Rol ve askı bilgisi bilerek yok: kişi kendini admin yapamaz, askısını kaldıramaz.
+    // Belgede olmayan isteğe bağlı alan geçerli sayılır; varsa türü ve uzunluğu denetlenir.
+    function yaziMi(veri, alan, enFazla) {
+      return !(alan in veri) || (veri[alan] is string && veri[alan].size() <= enFazla);
+    }
+    function evetHayirMi(veri, alan) {
+      return !(alan in veri) || veri[alan] is bool;
+    }
+
+    function gecerliProfil(veri) {
+      return veri.keys().hasOnly([
+          'adSoyad', 'ogrenciNo', 'eposta', 'fakulte', 'bolum', 'sinif',
+          'telefon', 'biyografi', 'ilgiAlanlari', 'olusturma',
+          'kesfedilebilir', 'profilGorunurlugu', 'akademikBilgiGoster',
+          'takipListesiniGoster', 'bildirimTercihleri', 'fotograf', 'universiteAdi'])
+        && veri.adSoyad is string && veri.adSoyad.size() > 0 && veri.adSoyad.size() <= 80
+        && veri.eposta == request.auth.token.email
+        && yaziMi(veri, 'universiteAdi', 100)
+        && yaziMi(veri, 'ogrenciNo', 20) && yaziMi(veri, 'fakulte', 100)
+        && yaziMi(veri, 'bolum', 100) && yaziMi(veri, 'sinif', 30)
+        && yaziMi(veri, 'telefon', 20) && yaziMi(veri, 'biyografi', 500)
+        && (!('ilgiAlanlari' in veri) || (veri.ilgiAlanlari is list && veri.ilgiAlanlari.size() <= 5))
+        && (!('profilGorunurlugu' in veri) || veri.profilGorunurlugu in ['herkes', 'universite'])
+        && evetHayirMi(veri, 'kesfedilebilir') && evetHayirMi(veri, 'akademikBilgiGoster')
+        && evetHayirMi(veri, 'takipListesiniGoster')
+        && (!('bildirimTercihleri' in veri)
+            || (veri.bildirimTercihleri is map && veri.bildirimTercihleri.size() <= 30))
+        && fotografAlani(veri);
+    }
+    // Fotoğraf adresi: yüklenen fotoğraf (fotograflar/{id}) ya da uygulamadaki hazır görsel
+    function fotografYolu(g) {
+      return g is string && (g.matches('foto:[A-Za-z0-9]{20}')
+        || g.matches('assets/images/kapaklar/[a-z_]+[.]jpg'));
+    }
+    function fotografAlani(v) {
+      return !('fotograf' in v) || v.fotograf == null || fotografYolu(v.fotograf);
+    }
+
+    // Bu hesap üniversite yönetimi mi / askıda mı?
+    function hesapAdmin(uid) {
+      return exists(/databases/$(database)/documents/yoneticiler/$(uid))
+        && get(/databases/$(database)/documents/yoneticiler/$(uid)).data.rol == 'Admin';
+    }
+    function hesapAskida(uid) {
+      return exists(/databases/$(database)/documents/askidakiler/$(uid));
+    }
+
+    // Kullanıcı profili: yalnızca sahibi yazar; sahibi ve üniversite yönetimi okur. Silinemez (hesap silme ayrı iş).
+    match /kullanicilar/{uid} {
+      allow read: if kendisi(uid) || (aktifHesap() && adminMi());
+      allow create: if kendisi(uid) && aktifHesap() && gecerliProfil(request.resource.data);
+      allow update: if kendisi(uid) && aktifHesap() && gecerliProfil(request.resource.data)
+        && request.resource.data.ogrenciNo == resource.data.ogrenciNo // öğrenci no değişmez
+        && request.resource.data.olusturma == resource.data.olusturma;
+      allow delete: if false;
+    }
+
+    // ================= ORTAK VERİLER (lib/ortak/veri/kisi_esitlemeleri.dart) =================
+
+    function yonetim() {
+      return aktifHesap() && adminMi();
+    }
+    // Kişinin onaylı üniversitesi; doğrulanmamışsa ''
+    function universitem() {
+      let yol = /databases/$(database)/documents/dogrulamalar/$(request.auth.uid);
+      return exists(yol) ? get(yol).data.universiteId : '';
+    }
+    function yeniVeri() {
+      return request.resource.data;
+    }
+    function simdiye(alan) {
+      return yeniVeri()[alan] is timestamp && yeniVeri()[alan] < request.time + duration.value(10, 'm');
+    }
+
+    // Örnek kayıtların bir kez yüklendiğini gösteren işaretler
+    match /kurulum/{koleksiyon} {
+      allow read: if yonetim() || (koleksiyon == 'duyuruBitis' && aktifHesap());
+      allow create: if yonetim();
+    }
+
+    match /universiteler/{id} {
+      allow read: if aktifHesap();
+      allow write: if yonetim();
+    }
+
+    // Herkese açık profil. E-posta, telefon ve öğrenci numarası bilerek yok; yalnızca altı
+    // deneme hesabı kendi adresini yazabilir.
+    function profilAyrintilari(v) {
+      return yaziMi(v, 'fakulte', 100) && yaziMi(v, 'bolum', 100) && yaziMi(v, 'sinif', 30)
+        && yaziMi(v, 'biyografi', 500) && v.ilgiAlanlari is list && v.ilgiAlanlari.size() <= 5
+        && fotografAlani(v);
+    }
+    match /kisiler/{uid} {
+      allow read: if aktifHesap();
+      allow create, update: if kendisi(uid) && aktifHesap()
+        && yeniVeri().keys().hasOnly(['adSoyad', 'acik', 'kesfedilebilir', 'akademikBilgiGoster',
+            'takipListesiniGoster', 'denemeHesabi', 'fakulte', 'bolum', 'sinif', 'biyografi',
+            'ilgiAlanlari', 'fotograf'])
+        && yeniVeri().adSoyad == request.auth.token.name
+        && yeniVeri().acik is bool && yeniVeri().kesfedilebilir is bool
+        && yeniVeri().akademikBilgiGoster is bool && yeniVeri().takipListesiniGoster is bool
+        && (yeniVeri().denemeHesabi == ''
+            || (yeniVeri().denemeHesabi == request.auth.token.email && denemeHesabi()))
+        && profilAyrintilari(yeniVeri());
+    }
+
+    // Profilini yalnızca kendi üniversitesine açan kişinin ayrıntıları
+    match /universiteProfilleri/{uid} {
+      allow read: if aktifHesap()
+        && (kendisi(uid) || resource.data.universiteId == universitem() || adminMi());
+      allow create, update: if kendisi(uid) && aktifHesap()
+        && yeniVeri().keys().hasOnly(['universiteId', 'fakulte', 'bolum', 'sinif', 'biyografi',
+            'ilgiAlanlari', 'fotograf'])
+        && yeniVeri().universiteId == universitem() && profilAyrintilari(yeniVeri());
+      allow delete: if kendisi(uid) && aktifHesap();
+    }
+
+    // Onaylı üniversite: kişi yalnızca doğrulanmış giriş e-postasının alan adıyla kendini
+    // onaylayabilir; bunun dışında onay ve geri alma üniversite yönetiminindir.
+    match /dogrulamalar/{uid} {
+      allow read: if aktifHesap();
+      allow create: if yonetim() || (kendisi(uid) && aktifHesap() && epostasiGuvenilir()
+        && yeniVeri().keys().hasOnly(['universiteId', 'tarih'])
+        && alanAdiUygun(yeniVeri().universiteId));
+      allow update, delete: if yonetim();
+    }
+    function alanAdiUygun(universiteId) {
+      let u = get(/databases/$(database)/documents/universiteler/$(universiteId)).data;
+      return u.aktif == true && request.auth.token.email.split('@')[1] in u.alanAdlari;
+    }
+
+    match /dogrulamaTalepleri/{uid} {
+      allow read: if aktifHesap() && (resource.data.kisi == request.auth.uid || adminMi());
+      allow create, update: if kendisi(uid) && aktifHesap() && epostasiGuvenilir()
+        && yeniVeri().keys().hasOnly(['kisi', 'adSoyad', 'universiteEpostasi', 'universiteId',
+            'tarih', 'durum', 'neden'])
+        && yeniVeri().kisi == uid && yeniVeri().adSoyad == request.auth.token.name
+        && yeniVeri().universiteEpostasi is string && yeniVeri().universiteEpostasi.size() <= 120
+        && yaziMi(yeniVeri(), 'universiteId', 80) && simdiye('tarih')
+        && yeniVeri().durum == 'KOD GÖNDERİLDİ' && yeniVeri().neden == '';
+      allow update: if yonetim() && degisenAlanlar().hasOnly(['durum', 'neden']);
+      allow delete: if (kendisi(uid) && aktifHesap()) || yonetim();
+    }
+
+    // Roller: { rol: 'Admin' }. Kişi kendi rolünü okur. Yalnızca üniversite yönetimi başkasını
+    // yönetime alır ya da çıkarır; kendi rolünü değiştiremez (en az bir yönetici hep kalır).
+    // Kulüp başkanlığı burada değil kulüp belgesinde durur (baskanKimlik).
+    match /yoneticiler/{uid} {
+      allow read: if kendisi(uid) || (aktifHesap() && adminMi());
+      allow create, update: if aktifHesap() && adminMi() && !kendisi(uid) && !hesapAskida(uid)
+        && request.resource.data.keys().hasOnly(['rol']) && request.resource.data.rol == 'Admin';
+      allow delete: if aktifHesap() && adminMi() && !kendisi(uid);
+    }
+
+    // Askıya alınan hesaplar: { neden: '...' }. Kişi kendi kaydını okur (girişte gerekçe
+    // gösterilir); yalnızca admin yazar. Yönetim hesapları askıya alınamaz.
+    match /askidakiler/{uid} {
+      allow read: if kendisi(uid) || (aktifHesap() && adminMi());
+      allow create, update: if aktifHesap() && adminMi() && !hesapAdmin(uid)
+        && request.resource.data.keys().hasOnly(['neden'])
+        && request.resource.data.neden is string
+        && request.resource.data.neden.size() >= 3 && request.resource.data.neden.size() <= 200;
+      allow delete: if aktifHesap() && adminMi();
+    }
+
+    // ================= KULÜPLER (lib/modul_a_kulupler/kulup_deposu.dart) =================
+    // Bütün yetkiler değişmeyen kullanıcı kimliğine (uid) bağlıdır; ad ve e-posta yetki vermez:
+    //   uyeler        { uid: ad }           ("ad:<Ad Soyad>" anahtarı: hesabı olmayan örnek üye)
+    //   baskanKimlik  uid                   yetkiHaritasi { uid: [yetkiler] }
+    //   uyeGorevleri  { uid: görev }        uyeAskilari   { uid: { bitis, neden } }
+
+    function kulupVerisi(kulupId) {
+      return get(/databases/$(database)/documents/kulupler/$(kulupId)).data;
+    }
+    function baskani(k) {
+      return k.baskanKimlik == request.auth.uid;
+    }
+    function ekipte(k) {
+      return request.auth.uid in k.yetkiHaritasi;
+    }
+    function kulupYetkilisi(k) {
+      return baskani(k) || ekipte(k) || adminMi();
+    }
+    function yetkisiVar(k, yetki) {
+      return baskani(k) || (ekipte(k) && yetki in k.yetkiHaritasi[request.auth.uid]) || adminMi();
+    }
+
+    function gecerliKulup(v) {
+      return v.keys().hasOnly(['ad', 'kategori', 'uyeSayisi', 'toplanti', 'yer', 'aciklama',
+          'gorsel', 'dogrulandi', 'uyeler', 'uyeGorevleri', 'uyeAskilari', 'baskanEposta',
+          'baskanKimlik', 'yonetimEkibi', 'yetkiHaritasi', 'uyelikAcik', 'otomatikOnay',
+          'eposta', 'instagram', 'logoKaynagi', 'kapakKaynagi'])
+        && v.ad is string && v.ad.size() >= 3 && v.ad.size() <= 80
+        && v.kategori in ['Teknoloji', 'Sanat', 'Spor', 'Gezi']
+        && v.uyeSayisi is int && v.uyeSayisi >= 0
+        && v.aciklama is string && v.aciklama.size() <= 2000
+        && v.uyeler is map && v.uyeGorevleri is map && v.uyeAskilari is map
+        && v.yetkiHaritasi is map && v.yonetimEkibi is list
+        && v.uyelikAcik is bool && v.otomatikOnay is bool;
+    }
+
+    function degisenAlanlar() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // Kulüp başkanı: başkanlık ve doğrulama dışında her şey (bunlar üniversite yönetiminin)
+    function baskanDegisikligi() {
+      return !degisenAlanlar().hasAny(['baskanEposta', 'baskanKimlik', 'dogrulandi'])
+        && request.auth.uid in request.resource.data.uyeler;
+    }
+
+    // Başkan dışındaki yönetici: her bölüm için ayrı yetki gerekir. Kimsenin adını
+    // değiştiremez, başkanı ve diğer yöneticileri çıkaramaz ya da askıya alamaz.
+    function yoneticiDegisikligi() {
+      let k = resource.data;
+      let y = k.yetkiHaritasi[request.auth.uid];
+      let d = degisenAlanlar();
+      let profil = ['ad', 'kategori', 'toplanti', 'yer', 'aciklama', 'gorsel', 'uyelikAcik',
+          'otomatikOnay', 'eposta', 'instagram', 'logoKaynagi', 'kapakKaynagi'];
+      return d.hasOnly(profil.concat(['uyeler', 'uyeSayisi', 'uyeGorevleri', 'uyeAskilari']))
+        && (!d.hasAny(profil) || 'manage_club_profile' in y)
+        && (!d.hasAny(['uyeler', 'uyeSayisi', 'uyeGorevleri', 'uyeAskilari']) || uyeDegisikligi(k, y));
+    }
+    function uyeDegisikligi(k, y) {
+      let yeni = request.resource.data;
+      let fark = yeni.uyeler.diff(k.uyeler);
+      let cikan = fark.removedKeys();
+      let gorevler = yeni.uyeGorevleri.diff(k.uyeGorevleri).affectedKeys();
+      let askilar = yeni.uyeAskilari.diff(k.uyeAskilari).affectedKeys();
+      let yoneticiler = k.yetkiHaritasi.keys().concat([k.baskanKimlik]);
+      return fark.changedKeys().size() == 0
+        && yeni.uyeSayisi == k.uyeSayisi + fark.addedKeys().size() - cikan.size()
+        && (fark.addedKeys().size() == 0 || 'approve_members' in y)
+        && (cikan.size() == 0 || ('remove_members' in y && !cikan.hasAny(yoneticiler)))
+        && (cikan.hasAll(gorevler) || 'manage_members' in y)
+        && (cikan.hasAll(askilar) || ('suspend_members' in y && !askilar.hasAny(yoneticiler)));
+    }
+
+    function davetYolu(kulupId) {
+      return /databases/$(database)/documents/kulupler/$(kulupId)/davetler/$(request.auth.token.email);
+    }
+    // Davet tek kullanımlıktır: katılma ile davetin "Kabul edildi" olması aynı anda yazılır.
+    // Kullanılmış davetle (ör. kulüpten çıkarıldıktan sonra) yeniden girilemez.
+    function davetKullaniliyor(kulupId) {
+      return get(davetYolu(kulupId)).data.durum == 'Bekliyor'
+        && getAfter(davetYolu(kulupId)).data.durum == 'Kabul edildi';
+    }
+
+    // Üyenin kendisi: yalnızca katılabilir (otomatik onay ya da davetle) veya adı değişince
+    // listedeki kendi adını güncelleyebilir.
+    function kendiUyeligi(kulupId) {
+      let eski = resource.data;
+      let yeni = request.resource.data;
+      let fark = yeni.uyeler.diff(eski.uyeler);
+      let ben = [request.auth.uid].toSet();
+      return fark.removedKeys().size() == 0
+        && yeni.uyeler[request.auth.uid] == request.auth.token.name
+        && ((fark.changedKeys() == ben && fark.addedKeys().size() == 0
+              && degisenAlanlar().hasOnly(['uyeler']))
+          || (fark.addedKeys() == ben && fark.changedKeys().size() == 0
+              && degisenAlanlar().hasOnly(['uyeler', 'uyeSayisi'])
+              && yeni.uyeSayisi == eski.uyeSayisi + 1
+              && epostasiGuvenilir()
+              && ((eski.uyelikAcik && eski.otomatikOnay) || davetKullaniliyor(kulupId))));
+    }
+
+    match /kulupler/{kulupId} {
+      allow read: if aktifHesap();
+      allow create: if aktifHesap() && adminMi() && gecerliKulup(request.resource.data);
+      allow delete: if aktifHesap() && adminMi();
+      allow update: if aktifHesap() && gecerliKulup(request.resource.data) && (
+        (baskani(resource.data) && baskanDegisikligi())
+        || (ekipte(resource.data) && yoneticiDegisikligi())
+        || kendiUyeligi(kulupId)
+        || adminMi());
+
+      // Üyelik başvuruları: başvuran kendininkini, yöneticiler kulübünkileri görür
+      match /basvurular/{basvuruId} {
+        allow read: if aktifHesap()
+          && (resource.data.basvuranKimlik == request.auth.uid
+              || kulupYetkilisi(kulupVerisi(kulupId)));
+        allow create: if aktifHesap() && (adminMi()
+          || (epostasiGuvenilir() && yeniBasvuru(request.resource.data, kulupId)));
+        allow update: if aktifHesap()
+          && yetkisiVar(kulupVerisi(kulupId), 'approve_members')
+          && basvuruKarari(request.resource.data, resource.data);
+        allow delete: if aktifHesap() && adminMi();
+      }
+      function yeniBasvuru(b, kulupId) {
+        let k = kulupVerisi(kulupId);
+        return b.keys().hasOnly(['kulupId', 'kulupAdi', 'adSoyad', 'ogrenciNo', 'bolum', 'neden',
+              'durum', 'tarih', 'basvuranEposta', 'basvuranKimlik', 'yoneticiNotu'])
+          && b.basvuranEposta == request.auth.token.email
+          && b.basvuranKimlik == request.auth.uid
+          && b.adSoyad == request.auth.token.name
+          && b.kulupId == kulupId && b.yoneticiNotu == ''
+          && b.neden is string && b.neden.size() <= 1000
+          && yaziMi(b, 'kulupAdi', 80) && yaziMi(b, 'ogrenciNo', 20)
+          && yaziMi(b, 'bolum', 100) && yaziMi(b, 'tarih', 30)
+          && k.uyelikAcik
+          && (b.durum == 'BEKLEMEDE' || (b.durum == 'KABUL EDİLDİ' && k.otomatikOnay));
+      }
+      // Karar bir kez verilir; sonuçlanmış başvurunun durumu değişmez (not eklenebilir)
+      function basvuruKarari(yeni, eski) {
+        return yeni.diff(eski).affectedKeys().hasOnly(['durum', 'yoneticiNotu', 'kulupAdi'])
+          && yaziMi(yeni, 'yoneticiNotu', 1000)
+          && (yeni.durum == eski.durum
+              || (eski.durum == 'BEKLEMEDE' && yeni.durum in ['KABUL EDİLDİ', 'REDDEDİLDİ']));
+      }
+
+      // Davetler (belge kimliği davet edilenin e-postası)
+      match /davetler/{eposta} {
+        allow get: if aktifHesap()
+          && (eposta == request.auth.token.email || kulupYetkilisi(kulupVerisi(kulupId)));
+        allow list: if aktifHesap() && kulupYetkilisi(kulupVerisi(kulupId));
+        allow create, update: if aktifHesap()
+          && yetkisiVar(kulupVerisi(kulupId), 'manage_members')
+          && request.resource.data.keys().hasOnly(['kulupId', 'eposta', 'davetEden', 'tarih', 'durum'])
+          && request.resource.data.eposta == eposta && request.resource.data.kulupId == kulupId
+          && request.resource.data.durum == 'Bekliyor';
+        allow update: if aktifHesap() && epostasiGuvenilir()
+          && eposta == request.auth.token.email && resource.data.durum == 'Bekliyor'
+          && degisenAlanlar().hasOnly(['durum'])
+          && request.resource.data.durum in ['Kabul edildi', 'Reddedildi'];
+      }
+
+      // Başkanlık devri: başkan talep eder, yalnızca admin sonuçlandırır
+      match /baskanlikTalepleri/{talepId} {
+        allow read: if aktifHesap() && (baskani(kulupVerisi(kulupId)) || adminMi());
+        allow create: if aktifHesap() && (adminMi() || (baskani(kulupVerisi(kulupId))
+          && request.resource.data.mevcutBaskanEposta == request.auth.token.email
+          && request.resource.data.durum == 'Onay bekliyor'));
+        allow update: if aktifHesap() && adminMi();
+      }
+
+      // İşlem geçmişi: yalnızca eklenir, kimse değiştiremez ya da silemez
+      match /islemler/{islemId} {
+        allow read: if aktifHesap() && kulupYetkilisi(kulupVerisi(kulupId));
+        allow create: if aktifHesap()
+          && request.resource.data.keys().hasOnly(['yapanEposta', 'yapanAd', 'islem', 'ayrinti', 'tarih'])
+          && request.resource.data.yapanEposta == request.auth.token.email
+          && request.resource.data.yapanAd == request.auth.token.name
+          && request.resource.data.islem is string && request.resource.data.islem.size() <= 80
+          && request.resource.data.ayrinti is string && request.resource.data.ayrinti.size() <= 300
+          && request.resource.data.tarih is timestamp;
+      }
+    }
+
+    // ================= ETKİNLİKLER (lib/modul_b_etkinlikler/etkinlik_esitlemesi.dart) =================
+
+    // Bu kulüpte (varsa) şu yetkiye sahip mi? Kulübe ait olmayan kayıtta yetki yalnızca yönetimin.
+    function kulupte(kulupId, yetki) {
+      return kulupId != '' && yetkisiVar(kulupVerisi(kulupId), yetki);
+    }
+    function etkinlikBilgileri() {
+      return ['ad', 'tur', 'tarih', 'yer', 'kontenjan', 'aciklama', 'kategori', 'katilimOnayli',
+          'afisKaynagi', 'ikon'];
+    }
+    function katilimAlanlari() {
+      return ['katilanlar', 'yedekler', 'bekleyenler', 'reddedilenler', 'adlar'];
+    }
+    function gecerliEtkinlik(e) {
+      return e.keys().hasOnly(etkinlikBilgileri().concat(katilimAlanlari()).concat(['kulupId',
+            'duzenleyen', 'olusturan', 'universiteId', 'gorsel', 'renk', 'ikonRengi', 'onayDurumu',
+            'redNedeni', 'bekleyenDegisiklik', 'iptalEdildi', 'iptalNedeni', 'sonrasiPaylasim',
+            'sonrasiFotograf', 'ornekKatilimci']))
+        && e.ad is string && e.ad.size() >= 3 && e.ad.size() <= 120
+        && e.yer is string && e.yer.size() > 0 && e.yer.size() <= 150
+        && e.aciklama is string && e.aciklama.size() <= 3000
+        && e.kontenjan is int && e.kontenjan >= 1 && e.kontenjan <= 5000
+        && e.tarih is timestamp && e.iptalEdildi is bool && e.katilimOnayli is bool
+        && e.onayDurumu in ['Onay bekliyor', 'Yayında', 'Reddedildi']
+        && e.katilanlar is list && e.yedekler is list && e.bekleyenler is list
+        && e.reddedilenler is list && e.adlar is map;
+    }
+    function bosEtkinlik(e) {
+      return e.katilanlar.size() == 0 && e.yedekler.size() == 0 && e.bekleyenler.size() == 0
+        && e.reddedilenler.size() == 0 && e.adlar.size() == 0 && e.ornekKatilimci == 0
+        && !e.iptalEdildi && e.redNedeni == '' && e.bekleyenDegisiklik == null
+        && e.sonrasiPaylasim == null && e.gorsel == null && e.tarih > request.time;
+    }
+    // Öğrencinin açtığı küçük sosyal ve spor etkinlikleri onaysız yayımlanır
+    function onaysizOlabilir(e) {
+      return e.kategori in ['Sosyal buluşmalar', 'Spor'] && e.kontenjan <= 30;
+    }
+    function ogrenciEtkinligi(e) {
+      return e.kategori in ['Sosyal buluşmalar', 'Spor', 'Workshop', 'Seminer']
+        && e.tur == 'Etkinlik' && e.kontenjan <= 500 && e.katilimOnayli == false
+        && e.ad.size() <= 80 && e.yer.size() <= 100 && e.aciklama.size() <= 1000
+        && e.tarih < request.time + duration.value(366, 'd');
+    }
+    function doluluk(e) {
+      return e.ornekKatilimci + e.katilanlar.size();
+    }
+
+    // Katılım bildirme: yer varsa katılımcı, yoksa yedek listenin SONUNA, onaylıysa bekleyenlere
+    function katiliyor(e, y) {
+      let ben = [request.auth.uid];
+      return !(e.katilanlar.concat(e.yedekler).concat(e.bekleyenler).concat(e.reddedilenler)
+            .hasAny(ben))
+        && y.adlar.diff(e.adlar).addedKeys() == ben.toSet()
+        && y.adlar[request.auth.uid] in [request.auth.token.name, '']
+        && y.reddedilenler == e.reddedilenler
+        && (e.katilimOnayli
+          ? (y.bekleyenler == e.bekleyenler.concat(ben) && y.katilanlar == e.katilanlar
+              && y.yedekler == e.yedekler)
+          : (y.bekleyenler == e.bekleyenler
+            && (doluluk(e) < e.kontenjan
+              ? (y.katilanlar == e.katilanlar.concat(ben) && y.yedekler == e.yedekler)
+              : (y.yedekler == e.yedekler.concat(ben) && y.katilanlar == e.katilanlar))));
+    }
+    // Vazgeçme: kişi yalnızca kendini çıkarır; boşalan yere yedek listenin BAŞINDAKİLER geçer
+    function vazgeciyor(e, y) {
+      let ben = [request.auth.uid];
+      let gecen = e.yedekler.size() - y.yedekler.size();
+      return y.adlar.diff(e.adlar).removedKeys() == ben.toSet()
+        && y.adlar.diff(e.adlar).affectedKeys().size() == 1
+        && y.reddedilenler == e.reddedilenler
+        && y.bekleyenler == e.bekleyenler.removeAll(ben)
+        && (e.katilanlar.hasAny(ben)
+          ? (gecen == 0
+            ? (y.yedekler == e.yedekler
+                && y.katilanlar.toSet() == e.katilanlar.removeAll(ben).toSet()
+                && y.katilanlar.size() == e.katilanlar.size() - 1)
+            : (gecen > 0 && e.yedekler == e.yedekler[0:gecen].concat(y.yedekler)
+                && y.katilanlar.toSet()
+                    == e.katilanlar.removeAll(ben).concat(e.yedekler[0:gecen]).toSet()
+                && y.katilanlar.size() == e.katilanlar.size() - 1 + gecen
+                && doluluk(y) <= e.kontenjan))
+          : (y.katilanlar == e.katilanlar && y.yedekler == e.yedekler.removeAll(ben)));
+    }
+    // Kişi yalnızca listedeki kendi adını güncelleyebilir (ad değişikliği, gizlilik)
+    function kendiAdi(e, y) {
+      return degisenAlanlar().hasOnly(['adlar'])
+        && y.adlar.diff(e.adlar).changedKeys() == [request.auth.uid].toSet()
+        && y.adlar.diff(e.adlar).affectedKeys().size() == 1
+        && y.adlar[request.auth.uid] in [request.auth.token.name, ''];
+    }
+    function kendiKatilimi(e, y) {
+      return degisenAlanlar().hasOnly(['katilanlar', 'yedekler', 'bekleyenler', 'adlar'])
+        && (kendiAdi(e, y)
+          || (e.onayDurumu == 'Yayında' && !e.iptalEdildi && e.tarih > request.time
+            && (e.olusturan == '' || e.universiteId == universitem())
+            && (katiliyor(e, y) || vazgeciyor(e, y))));
+    }
+
+    // Kontenjan artınca açılan yerlere yalnızca yedek listenin BAŞINDAKİLER geçer
+    function yedektenGecis(e, y) {
+      let gecen = e.yedekler.size() - y.yedekler.size();
+      return gecen == 0
+        ? (y.katilanlar == e.katilanlar && y.yedekler == e.yedekler)
+        : (gecen > 0 && e.yedekler == e.yedekler[0:gecen].concat(y.yedekler)
+            && y.katilanlar.toSet() == e.katilanlar.concat(e.yedekler[0:gecen]).toSet()
+            && y.katilanlar.size() == e.katilanlar.size() + gecen
+            && doluluk(y) <= y.kontenjan);
+    }
+
+    // Etkinliği yönetenin (kulüp yetkilisi ya da etkinliği açan öğrenci) düzenlemeleri.
+    // Üniversite onayı atlanamaz: yayındaki etkinliğin bilgisi ancak onaysız türde değişir.
+    function duzenliyor(e, y) {
+      let d = degisenAlanlar();
+      return !e.iptalEdildi && e.tarih > request.time
+        && (e.onayDurumu == 'Yayında'
+          ? (d.hasOnly(['bekleyenDegisiklik'])
+              || (e.olusturan != '' && onaysizOlabilir(y) && y.kontenjan >= doluluk(e)
+                  && y.bekleyenDegisiklik == null && y.tarih > request.time
+                  && yedektenGecis(e, y)
+                  && d.hasOnly(etkinlikBilgileri().concat(['bekleyenDegisiklik', 'katilanlar',
+                      'yedekler']))))
+          : (d.hasOnly(etkinlikBilgileri().concat(['onayDurumu', 'redNedeni']))
+              && y.redNedeni == '' && y.tarih > request.time
+              && (y.onayDurumu == 'Onay bekliyor'
+                  || (e.olusturan != '' && y.onayDurumu == 'Yayında' && onaysizOlabilir(y)))));
+    }
+    function iptalEdiyor(e, y) {
+      return degisenAlanlar().hasOnly(['iptalEdildi', 'iptalNedeni', 'bekleyenDegisiklik'])
+        && !e.iptalEdildi && y.iptalEdildi && y.bekleyenDegisiklik == null
+        && e.tarih > request.time && y.iptalNedeni.size() >= 5 && y.iptalNedeni.size() <= 500;
+    }
+    // Katılım başvurusunun kararı: her seferinde bir kişi bekleyenlerden başka bir listeye geçer
+    function kararVeriyor(e, y) {
+      let kisi = e.bekleyenler.toSet().difference(y.bekleyenler.toSet());
+      return degisenAlanlar().hasOnly(['katilanlar', 'yedekler', 'bekleyenler', 'reddedilenler'])
+        && y.bekleyenler.size() == e.bekleyenler.size() - kisi.size() && kisi.size() >= 1
+        && y.katilanlar.toSet().difference(e.katilanlar.toSet())
+            .union(y.yedekler.toSet().difference(e.yedekler.toSet()))
+            .union(y.reddedilenler.toSet().difference(e.reddedilenler.toSet())) == kisi
+        && y.katilanlar.hasAll(e.katilanlar) && y.yedekler.hasAll(e.yedekler)
+        && y.reddedilenler.hasAll(e.reddedilenler)
+        && y.katilanlar.size() + y.yedekler.size() + y.reddedilenler.size()
+            == e.katilanlar.size() + e.yedekler.size() + e.reddedilenler.size() + kisi.size()
+        && (y.katilanlar.size() == e.katilanlar.size() || doluluk(y) <= e.kontenjan);
+    }
+    function kulupDegisikligi(e, y) {
+      return e.kulupId != '' && (
+        (duzenliyor(e, y) && kulupte(e.kulupId, 'manage_events'))
+        || (iptalEdiyor(e, y) && kulupte(e.kulupId, 'cancel_events'))
+        || (kararVeriyor(e, y) && kulupte(e.kulupId, 'approve_event_applications'))
+        || (degisenAlanlar().hasOnly(['sonrasiPaylasim', 'sonrasiFotograf'])
+            && e.onayDurumu == 'Yayında' && !e.iptalEdildi && e.tarih <= request.time
+            && yaziMi(y, 'sonrasiPaylasim', 2000) && kulupte(e.kulupId, 'manage_events')));
+    }
+    function etkinligiGorur(e) {
+      return (e.onayDurumu == 'Yayında' && (e.olusturan == '' || e.universiteId == universitem()))
+        || e.olusturan == request.auth.uid
+        || (e.kulupId != '' && kulupYetkilisi(kulupVerisi(e.kulupId)))
+        || adminMi();
+    }
+
+    match /etkinlikler/{id} {
+      allow read: if aktifHesap() && etkinligiGorur(resource.data);
+      allow create: if kurulumda('etkinlikler') || (aktifHesap() && gecerliEtkinlik(yeniVeri())
+        && bosEtkinlik(yeniVeri())
+        && ((yeniVeri().olusturan == '' && yeniVeri().onayDurumu == 'Onay bekliyor'
+              && kulupte(yeniVeri().kulupId, 'manage_events'))
+          || (yeniVeri().olusturan == request.auth.uid && yeniVeri().kulupId == ''
+              && yeniVeri().universiteId == universitem() && universitem() != ''
+              && yeniVeri().duzenleyen == request.auth.token.name
+              && ogrenciEtkinligi(yeniVeri())
+              && (yeniVeri().onayDurumu == 'Onay bekliyor'
+                  || (yeniVeri().onayDurumu == 'Yayında' && onaysizOlabilir(yeniVeri()))))));
+      allow update: if aktifHesap() && gecerliEtkinlik(yeniVeri())
+        && (kendiKatilimi(resource.data, yeniVeri())
+          || (resource.data.olusturan == request.auth.uid
+              && ((duzenliyor(resource.data, yeniVeri()) && ogrenciEtkinligi(yeniVeri()))
+                || iptalEdiyor(resource.data, yeniVeri())))
+          || kulupDegisikligi(resource.data, yeniVeri())
+          || adminMi());
+      allow delete: if yonetim();
+    }
+
+    // Katılımcının kişisel bilgileri. Yoklamayı kişi kendisi işaretleyemez.
+    match /katilimlar/{id} {
+      function katilimYoneticisi(k) {
+        return k.kulupId != '' && (kulupte(k.kulupId, 'manage_events')
+          || kulupte(k.kulupId, 'approve_event_applications'));
+      }
+      allow read: if aktifHesap()
+        && (resource.data.kisi == request.auth.uid || katilimYoneticisi(resource.data) || adminMi());
+      allow create: if kurulumda('katilimlar') || (aktifHesap()
+        && id == yeniVeri().etkinlikId + '_' + request.auth.uid
+        && yeniVeri().keys().hasOnly(['etkinlikId', 'kulupId', 'kisi', 'adSoyad', 'ogrenciNo',
+            'telefon', 'kod', 'geldi'])
+        && yeniVeri().kisi == request.auth.uid && yeniVeri().geldi == false
+        && yeniVeri().adSoyad is string && yeniVeri().adSoyad.size() <= 80
+        && yaziMi(yeniVeri(), 'ogrenciNo', 20) && yaziMi(yeniVeri(), 'telefon', 20)
+        && yeniVeri().kod is string && yeniVeri().kod.size() == 6
+        && yeniVeri().kulupId == get(/databases/$(database)/documents/etkinlikler/$(yeniVeri().etkinlikId)).data.kulupId);
+      allow update: if aktifHesap() && degisenAlanlar().hasOnly(['geldi'])
+        && resource.data.geldi == false && (katilimYoneticisi(resource.data) || adminMi());
+      allow delete: if aktifHesap() && ((resource.data.kisi == request.auth.uid
+        && resource.data.geldi == false) || adminMi());
+    }
+
+    // Örnek kayıtlar yalnızca bir kez, kurulum işareti henüz yokken yüklenebilir. Sonrasında
+    // yönetim hesabı bile başkası adına takip, beğeni, gönderi ya da mesaj oluşturamaz.
+    function kurulumda(koleksiyon) {
+      return yonetim() && !exists(/databases/$(database)/documents/kurulum/$(koleksiyon));
+    }
+    function ben() {
+      return request.auth.uid;
+    }
+    function engelYok(kisi) {
+      return !exists(/databases/$(database)/documents/engellemeler/$(ben() + '_' + kisi))
+        && !exists(/databases/$(database)/documents/engellemeler/$(kisi + '_' + ben()));
+    }
+    // Bu kişinin içeriğini okuyabilir miyim? engelListeleri/{uid}: engellediklerim ve beni
+    // engelleyenler. Listesi boş olanın sorgusu süzgeçsiz de kabul edilir (eski sürümler).
+    function engelsiz(kisi) {
+      let yol = /databases/$(database)/documents/engelListeleri/$(request.auth.uid);
+      return !exists(yol) || get(yol).data.kisiler.size() == 0 || !(kisi in get(yol).data.kisiler);
+    }
+    // Listeye yalnızca kendimi ekledim ya da çıkardım
+    function yalnizKendim(eski, yeni) {
+      return eski.toSet().difference(yeni.toSet()).union(yeni.toSet().difference(eski.toSet()))
+        == [request.auth.uid].toSet();
+    }
+
+    // ================= DUYURULAR (lib/modul_d_duyurular/duyuru_esitlemesi.dart) =================
+
+    function duyuruMetni() {
+      return ['baslik', 'ozet', 'metin', 'gorsel', 'duzenlendi', 'yorumlaraAcik', 'anketKapali',
+          'bitis'];
+    }
+    // `bitis` alanı eski kayıtlarda ve eski sürümün yazdıklarında yoktur: süresiz sayılır
+    function suresiVar(d) {
+      return d.get('bitis', timestamp.date(9999, 1, 1)) > request.time;
+    }
+    function gecerliDuyuru(d) {
+      return d.keys().hasOnly(duyuruMetni().concat(['kulupId', 'birim', 'tarih', 'an', 'resmi',
+            'uygulama', 'ikon', 'renk', 'ikonRengi', 'anketSoru', 'anketSecenekler', 'oylar']))
+        && d.baslik is string && d.baslik.size() > 0 && d.baslik.size() <= 150
+        && d.ozet is string && d.ozet.size() <= 300
+        && d.metin is string && d.metin.size() <= 5000
+        && d.anketSecenekler is list && d.anketSecenekler.size() <= 10 && d.oylar is map
+        && d.yorumlaraAcik is bool && d.anketKapali is bool
+        && (!('bitis' in d) || d.bitis is timestamp);
+    }
+    match /duyurular/{id} {
+      allow read: if aktifHesap();
+      allow create: if aktifHesap() && gecerliDuyuru(yeniVeri()) && (adminMi()
+        || (kulupte(yeniVeri().kulupId, 'publish_announcements') && yeniVeri().oylar.size() == 0
+            && yeniVeri().resmi == false && yeniVeri().uygulama == false && simdiye('an')
+            && suresiVar(yeniVeri())));
+      allow update: if aktifHesap() && gecerliDuyuru(yeniVeri())
+        && ((degisenAlanlar().hasOnly(duyuruMetni())
+              && (adminMi() || kulupte(resource.data.kulupId, 'manage_posts'))
+              && !(resource.data.anketKapali && !yeniVeri().anketKapali)
+              && (!degisenAlanlar().hasAny(['bitis']) || suresiVar(yeniVeri())))
+          || (degisenAlanlar().hasOnly(['oylar']) && !resource.data.anketKapali
+              && suresiVar(resource.data)
+              && yeniVeri().oylar.diff(resource.data.oylar).affectedKeys() == [ben()].toSet()
+              && yeniVeri().oylar.diff(resource.data.oylar).addedKeys() == [ben()].toSet()
+              && yeniVeri().oylar[ben()] is int && yeniVeri().oylar[ben()] >= 0
+              && yeniVeri().oylar[ben()] < resource.data.anketSecenekler.size()));
+      allow delete: if aktifHesap() && (adminMi() || kulupte(resource.data.kulupId, 'manage_posts'));
+    }
+    match /duyuruYorumlari/{id} {
+      function duyurusu(duyuruId) {
+        return get(/databases/$(database)/documents/duyurular/$(duyuruId)).data;
+      }
+      allow read: if aktifHesap();
+      allow create: if kurulumda('duyuruYorumlari') || (aktifHesap()
+        && yeniVeri().keys().hasOnly(['duyuruId', 'yazar', 'yazarAd', 'metin', 'an', 'kaldirildi'])
+        && yeniVeri().yazar == ben() && yeniVeri().yazarAd == request.auth.token.name
+        && yeniVeri().metin is string && yeniVeri().metin.size() >= 2
+        && yeniVeri().metin.size() <= 300 && yeniVeri().kaldirildi == false && simdiye('an')
+        && duyurusu(yeniVeri().duyuruId).kulupId != ''
+        && duyurusu(yeniVeri().duyuruId).yorumlaraAcik == true
+        && suresiVar(duyurusu(yeniVeri().duyuruId)));
+      allow update: if aktifHesap() && degisenAlanlar().hasOnly(['kaldirildi'])
+        && yeniVeri().kaldirildi == true
+        && (adminMi() || kulupte(duyurusu(resource.data.duyuruId).kulupId, 'moderate_comments'));
+      allow delete: if aktifHesap() && (resource.data.yazar == ben() || adminMi());
+    }
+
+    // ================= BİLDİRİMLER (lib/modul_c_katilim/bildirim_esitlemesi.dart) =================
+
+    match /bildirimler/{id} {
+      function kulupYetkim(b) {
+        return b.kulupId != '' && kulupYetkilisi(kulupVerisi(b.kulupId));
+      }
+      allow read: if aktifHesap() && (resource.data.herkese == true
+        || ben() in resource.data.alicilar || resource.data.gonderen == ben());
+      allow create: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['baslik', 'aciklama', 'an', 'ikon', 'tur', 'olay', 'kaynak',
+            'herkese', 'alicilar', 'gonderen', 'kulupId', 'okuyanlar'])
+        && yeniVeri().gonderen == ben() && simdiye('an')
+        && yeniVeri().baslik is string && yeniVeri().baslik.size() <= 120
+        && yeniVeri().aciklama is string && yeniVeri().aciklama.size() <= 500
+        && yeniVeri().okuyanlar.size() == 0
+        && (yeniVeri().herkese == true
+          ? (yeniVeri().alicilar.size() == 0 && (adminMi() || kulupYetkim(yeniVeri())))
+          : ((yeniVeri().alicilar.size() == 1 && engelYok(yeniVeri().alicilar[0]))
+            || (yeniVeri().alicilar.size() > 1 && yeniVeri().alicilar.size() <= 50)
+            || (yeniVeri().alicilar.size() <= 1000 && (adminMi() || kulupYetkim(yeniVeri())))));
+      // Alıcı yalnızca "okudum" bilgisini, gönderen yalnızca metni değiştirir
+      allow update: if aktifHesap()
+        && ((degisenAlanlar().hasOnly(['okuyanlar'])
+              && (resource.data.herkese == true || ben() in resource.data.alicilar)
+              && yalnizKendim(resource.data.okuyanlar, yeniVeri().okuyanlar))
+          || (resource.data.gonderen == ben()
+              && degisenAlanlar().hasOnly(['baslik', 'aciklama', 'an', 'okuyanlar'])
+              && yeniVeri().okuyanlar.size() == 0 && simdiye('an')
+              && yeniVeri().baslik.size() <= 120 && yeniVeri().aciklama.size() <= 500));
+      allow delete: if aktifHesap() && (resource.data.gonderen == ben()
+        || resource.data.alicilar == [ben()]
+        // Grup başvurusu sonuçlanınca bütün grup yöneticilerinin bildirimi kalkar
+        || (ben() in resource.data.alicilar && resource.data.kaynak.matches('grupistek:.*'))
+        || adminMi());
+    }
+
+    // ============ TAKİP, ENGEL, EŞLEŞME (lib/modul_k_kisiler/iliski_esitlemesi.dart) ============
+
+    match /takipler/{id} {
+      allow read: if aktifHesap();
+      allow create, update: if kurulumda('takipler') || (aktifHesap()
+        && yeniVeri().keys().hasOnly(['eden', 'edilen', 'zaman']) && simdiye('zaman')
+        && yeniVeri().eden == ben() && yeniVeri().edilen != ben()
+        && id == ben() + '_' + yeniVeri().edilen && !hesapAdmin(ben()) && engelYok(yeniVeri().edilen));
+      allow delete: if aktifHesap() && (resource.data.eden == ben() || resource.data.edilen == ben());
+    }
+    match /engellemeler/{id} {
+      allow read: if aktifHesap()
+        && (resource.data.engelleyen == ben() || resource.data.engellenen == ben());
+      allow create, update: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['engelleyen', 'engellenen', 'zaman']) && simdiye('zaman')
+        && yeniVeri().engelleyen == ben() && yeniVeri().engellenen != ben()
+        && id == ben() + '_' + yeniVeri().engellenen
+        && !hesapAdmin(yeniVeri().engellenen);
+      allow delete: if aktifHesap() && resource.data.engelleyen == ben();
+    }
+    // Engellilerin içeriğini kapatan liste. Kişi listesini istediği gibi değiştiremez: bir kişi
+    // ancak arada gerçekten engel varsa eklenir, hiç engel kalmadıysa çıkarılır.
+    match /engelListeleri/{uid} {
+      function engelKaydi(a, b) {
+        return existsAfter(/databases/$(database)/documents/engellemeler/$(a + '_' + b))
+          || existsAfter(/databases/$(database)/documents/engellemeler/$(b + '_' + a));
+      }
+      function gecerliDegisim(eski, yeni) {
+        let eklenen = yeni.removeAll(eski);
+        let cikan = eski.removeAll(yeni);
+        return yeni.size() == eski.size() + eklenen.size() - cikan.size()
+          && ((eklenen.size() == 0 && cikan.size() == 0)
+            || (eklenen.size() == 1 && cikan.size() == 0 && engelKaydi(uid, eklenen[0])
+                && (uid == ben() || eklenen[0] == ben()))
+            || (eklenen.size() == 0 && cikan.size() == 1 && !engelKaydi(uid, cikan[0])
+                && (uid == ben() || cikan[0] == ben())));
+      }
+      allow read: if aktifHesap() && resource.data.kisi == ben();
+      allow create, update: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['kisi', 'kisiler']) && yeniVeri().kisi == uid
+        && yeniVeri().kisiler is list
+        && gecerliDegisim(resource == null ? [] : resource.data.kisiler, yeniVeri().kisiler);
+    }
+    // Kimin kimi beğendiğini yalnızca beğenen görür
+    match /tepkiler/{id} {
+      allow read: if aktifHesap() && resource.data.kim == ben();
+      allow create, update: if kurulumda('tepkiler') || (aktifHesap()
+        && yeniVeri().keys().hasOnly(['kim', 'kime', 'tur', 'zaman']) && simdiye('zaman')
+        && yeniVeri().zaman > request.time - duration.value(10, 'm')
+        && yeniVeri().kim == ben() && yeniVeri().kime != ben()
+        && id == ben() + '_' + yeniVeri().kime && yeniVeri().tur in ['begen', 'gec']
+        && !hesapAdmin(ben()) && universitem() != '' && engelYok(yeniVeri().kime));
+      allow delete: if aktifHesap() && resource.data.kim == ben();
+    }
+    match /eslesmeler/{id} {
+      // `kim`, `kime`yi beğenmiş mi (ve varsa önceki eşleşme bittikten SONRA mı)?
+      function begenmis(kim, kime, sonra) {
+        let yol = /databases/$(database)/documents/tepkiler/$(kim + '_' + kime);
+        return exists(yol) && get(yol).data.tur == 'begen' && get(yol).data.zaman > sonra;
+      }
+      function karsilikli(e, sonra) {
+        return e.keys().hasOnly(['no', 'kisiler', 'zaman', 'aktif', 'bitis'])
+          && e.kisiler.size() == 2 && ben() in e.kisiler && e.kisiler[0] < e.kisiler[1]
+          && id == e.kisiler[0] + '_' + e.kisiler[1] && e.no is int
+          && e.aktif == true && e.bitis == null && e.zaman is timestamp
+          && engelYok(e.kisiler[0] == ben() ? e.kisiler[1] : e.kisiler[0])
+          && begenmis(e.kisiler[0], e.kisiler[1], sonra)
+          && begenmis(e.kisiler[1], e.kisiler[0], sonra);
+      }
+      allow read: if aktifHesap() && ben() in resource.data.kisiler;
+      allow create: if aktifHesap() && karsilikli(yeniVeri(), timestamp.value(0));
+      allow update: if aktifHesap() && ben() in resource.data.kisiler
+        && ((resource.data.aktif == true && yeniVeri().aktif == false
+              && degisenAlanlar().hasOnly(['aktif', 'bitis']) && yeniVeri().bitis is timestamp)
+          || (resource.data.aktif == false && karsilikli(yeniVeri(), resource.data.bitis)));
+    }
+    // ================= GRUPLAR (lib/modul_l_gruplar/grup_esitlemesi.dart) =================
+
+    function grupVerisi(no) {
+      return get(/databases/$(database)/documents/gruplar/$(string(no))).data;
+    }
+    function grupYonetir(g) {
+      return g.sahip == ben() || ben() in g.moderatorler;
+    }
+    // Grubun içindekileri okuyabilir mi? (açık grubu aynı üniversiteden herkes okur)
+    function grupOkur(g) {
+      return g.durum == 'aktif' && (ben() in g.uyeKimlikleri
+        || (g.tur == 'acik' && g.universiteId == universitem() && !(ben() in g.yasaklilar)));
+    }
+    function grupUyesi(g) {
+      return g.durum == 'aktif' && ben() in g.uyeKimlikleri;
+    }
+
+    match /gruplar/{no} {
+      function gecerliGrup(g) {
+        return g.keys().hasOnly(['no', 'ad', 'aciklama', 'kategori', 'tur', 'universiteId',
+              'olusturma', 'durum', 'kapatmaNedeni', 'sahip', 'moderatorler', 'uyeler',
+              'uyeKimlikleri', 'istekler', 'davetler', 'davetliler', 'yasaklilar',
+              'sabitGonderiler'])
+          && no == string(g.no)
+          && g.ad is string && g.ad.size() >= 3 && g.ad.size() <= 40
+          && g.aciklama is string && g.aciklama.size() <= 300
+          && yaziMi(g, 'kategori', 40) && yaziMi(g, 'kapatmaNedeni', 300)
+          && g.tur in ['acik', 'onayli', 'ozel'] && g.durum in ['aktif', 'kapali']
+          && g.uyeler.size() <= 500 && g.davetler.size() <= 30 && g.istekler.size() <= 500
+          && g.moderatorler.size() <= 5 && g.sabitGonderiler.size() <= 3
+          && g.uyeKimlikleri.size() == g.uyeler.size()
+          && g.uyeKimlikleri.toSet() == g.uyeler.keys().toSet()
+          && g.davetliler.size() == g.davetler.size()
+          && g.davetliler.toSet() == g.davetler.keys().toSet()
+          && g.sahip in g.uyeler && g.uyeKimlikleri.hasAll(g.moderatorler)
+          && !(g.sahip in g.moderatorler);
+      }
+      // Kişinin kendi katılması, başvurusu, vazgeçmesi, daveti reddetmesi, ayrılması
+      function kendisiIcin(e, y) {
+        let b = [ben()].toSet();
+        let uye = y.uyeler.diff(e.uyeler);
+        let istek = y.istekler.diff(e.istekler);
+        let davet = y.davetler.diff(e.davetler);
+        let katilabilir = e.durum == 'aktif' && e.universiteId == universitem()
+          && !(ben() in e.yasaklilar) && !hesapAdmin(ben());
+        return degisenAlanlar().hasOnly(['uyeler', 'uyeKimlikleri', 'moderatorler', 'istekler',
+              'davetler', 'davetliler'])
+          && uye.affectedKeys().hasOnly(b) && istek.affectedKeys().hasOnly(b)
+          && davet.affectedKeys().hasOnly(b)
+          && uye.changedKeys().size() == 0 && davet.addedKeys().size() == 0
+          && (uye.addedKeys().size() == 0
+              || (katilabilir && (e.tur == 'acik' || ben() in e.davetler)))
+          && (istek.addedKeys().size() == 0 || (katilabilir && e.tur == 'onayli'))
+          && (y.moderatorler == e.moderatorler
+              || (uye.removedKeys() == b && y.moderatorler == e.moderatorler.removeAll([ben()])));
+      }
+      // Sahip ve moderatörler. Yeni üye yalnızca başvuranlar arasından alınabilir.
+      function yonetiyor(e, y) {
+        let d = degisenAlanlar();
+        let uye = y.uyeler.diff(e.uyeler);
+        let sahibi = e.sahip == ben();
+        return e.durum == 'aktif' && grupYonetir(e)
+          && !d.hasAny(['no', 'universiteId', 'olusturma'])
+          && uye.changedKeys().size() == 0
+          && uye.addedKeys().difference(e.istekler.keys().toSet()).size() == 0
+          && y.istekler.diff(e.istekler).addedKeys().size() == 0
+          && !y.davetler.diff(e.davetler).addedKeys().hasAny(e.yasaklilar)
+          && (sahibi || (!d.hasAny(['ad', 'aciklama', 'kategori', 'tur', 'durum',
+                'kapatmaNedeni', 'sahip', 'moderatorler'])
+              && !uye.removedKeys().hasAny(e.moderatorler)))
+          && (y.sahip == e.sahip || (y.sahip in e.uyeler && e.sahip in y.uyeler));
+      }
+      allow read: if aktifHesap() && (ben() in resource.data.uyeKimlikleri
+        || ben() in resource.data.davetliler
+        || (resource.data.tur in ['acik', 'onayli'] && resource.data.universiteId == universitem())
+        || adminMi());
+      allow create: if kurulumda('gruplar') || (aktifHesap() && gecerliGrup(yeniVeri())
+        && yeniVeri().sahip == ben() && yeniVeri().uyeler.size() == 1
+        && yeniVeri().istekler.size() == 0 && yeniVeri().yasaklilar.size() == 0
+        && yeniVeri().sabitGonderiler.size() == 0 && yeniVeri().durum == 'aktif'
+        && yeniVeri().universiteId == universitem() && universitem() != ''
+        && simdiye('olusturma') && !hesapAdmin(ben()));
+      allow update: if aktifHesap() && gecerliGrup(yeniVeri())
+        && (kendisiIcin(resource.data, yeniVeri()) || yonetiyor(resource.data, yeniVeri())
+          || (degisenAlanlar().hasOnly(['durum', 'kapatmaNedeni', 'istekler', 'davetler',
+                'davetliler']) && adminMi()));
+    }
+
+    // ============ GÖNDERİLER (lib/modul_j_gonderiler/gonderi_esitlemesi.dart) ============
+
+    // Anonim içeriğin gerçek sahibi. Başkası okuyamaz; içerik belgesinde de yazmaz.
+    function anonimSahibiyim(id) {
+      let yol = /databases/$(database)/documents/anonimSahipler/$(id);
+      return exists(yol) && get(yol).data.sahip == ben();
+    }
+    function anonimYasakliyim() {
+      let yol = /databases/$(database)/documents/anonimYasaklar/$(ben());
+      return exists(yol) && get(yol).data.bitis > request.time;
+    }
+    function gonderiVerisi(id) {
+      return get(/databases/$(database)/documents/gonderiler/$(id)).data;
+    }
+    function yayindakiniOkur(v) {
+      return v.durum == 'aktif' && (v.grupNo == 0
+        ? (v.gorunurluk == 'herkes' || (v.universiteId == universitem() && universitem() != ''))
+        : grupOkur(grupVerisi(v.grupNo)));
+    }
+    function icerikSahibiyim(v, id) {
+      return v.yazar == '' ? anonimSahibiyim(id) : v.yazar == ben();
+    }
+    // Grup gönderisini ya da yorumunu kaldırabilecek grup yöneticisi (moderatör, sahibin ve
+    // öteki moderatörlerin içeriğine dokunamaz)
+    function grupIcerigiYonetir(v) {
+      let g = grupVerisi(v.grupNo);
+      return g.durum == 'aktif' && (g.sahip == ben()
+        || (ben() in g.moderatorler && v.yazar != g.sahip && !(v.yazar in g.moderatorler)));
+    }
+
+    match /anonimSahipler/{id} {
+      allow read: if aktifHesap() && (resource.data.sahip == ben() || adminMi());
+      allow create: if kurulumda('anonimSahipler') || (aktifHesap()
+        && yeniVeri().keys().hasOnly(['sahip']) && yeniVeri().sahip == ben()
+        && id.matches('[gy][0-9]+') && !hesapAdmin(ben())
+        && !exists(/databases/$(database)/documents/gonderiler/$(id))
+        && !exists(/databases/$(database)/documents/gonderiYorumlari/$(id)));
+    }
+    match /anonimYasaklar/{uid} {
+      allow read: if aktifHesap() && (resource.data.kisi == ben() || adminMi());
+      allow write: if yonetim();
+    }
+    match /anonimEngeller/{id} {
+      allow read, delete: if aktifHesap() && resource.data.engelleyen == ben();
+      allow create: if aktifHesap() && yeniVeri().engelleyen == ben()
+        && yeniVeri().keys().hasOnly(['no', 'engelleyen', 'hedef', 'takmaAd', 'avatar', 'zaman'])
+        && id == ben() + '_' + string(yeniVeri().no)
+        && yaziMi(yeniVeri(), 'hedef', 60) && yaziMi(yeniVeri(), 'takmaAd', 40)
+        && yaziMi(yeniVeri(), 'avatar', 10);
+    }
+    match /kaydedilenler/{uid} {
+      allow read: if aktifHesap() && resource.data.kisi == ben();
+      allow create, update: if kurulumda('kaydedilenler') || (kendisi(uid) && aktifHesap()
+        && yeniVeri().keys().hasOnly(['kisi', 'gonderiler']) && yeniVeri().kisi == uid
+        && yeniVeri().gonderiler is list && yeniVeri().gonderiler.size() <= 2000);
+    }
+
+    match /gonderiler/{id} {
+      function gecerliGonderi(g) {
+        return g.keys().hasOnly(['no', 'yazar', 'takmaAd', 'avatar', 'universiteId', 'metin',
+              'medya', 'kategori', 'gorunurluk', 'olusturma', 'guncelleme', 'durum',
+              'begenenler', 'grupNo', 'grupDuyurusu'])
+          && id == 'g' + string(g.no)
+          && g.metin is string && g.metin.size() <= 1000
+          && g.medya is list && g.medya.size() <= 4 && (g.metin.size() > 0 || g.medya.size() > 0)
+          && g.kategori in ['Genel', 'Soru', 'Kariyer', 'Ders', 'Sosyal', 'Etkinlik']
+          && g.gorunurluk in ['universite', 'herkes']
+          && g.durum in ['aktif', 'gizli', 'silindi'] && g.grupNo is int
+          && yaziMi(g, 'takmaAd', 40) && yaziMi(g, 'avatar', 10)
+          && ((g.yazar != '' && g.grupNo == 0) || g.gorunurluk == 'universite')
+          && (g.yazar != '' || (g.medya.size() == 0 && g.takmaAd != '' && g.grupNo == 0))
+          && (g.grupNo != 0 || g.grupDuyurusu == false);
+      }
+      function begeniyor(e, y) {
+        return degisenAlanlar().hasOnly(['begenenler']) && yalnizKendim(e.begenenler, y.begenenler)
+          && !hesapAdmin(ben()) && yayindakiniOkur(e)
+          && (e.grupNo == 0 || grupUyesi(grupVerisi(e.grupNo)))
+          && (e.yazar == '' ? !anonimSahibiyim(id) : (e.yazar == ben() || engelYok(e.yazar)));
+      }
+      function sahibiDegistiriyor(e, y) {
+        return icerikSahibiyim(e, id) && e.durum != 'silindi'
+          && ((degisenAlanlar().hasOnly(['metin', 'medya', 'kategori', 'gorunurluk', 'guncelleme'])
+                && simdiye('guncelleme')
+                && (e.grupNo == 0 || grupUyesi(grupVerisi(e.grupNo))))
+            || (degisenAlanlar().hasOnly(['durum']) && y.durum == 'silindi'));
+      }
+      allow read: if aktifHesap()
+        && (resource.data.yazar == ben()
+          || (yayindakiniOkur(resource.data) && engelsiz(resource.data.yazar)) || adminMi());
+      allow create: if kurulumda('gonderiler') || (aktifHesap() && gecerliGonderi(yeniVeri())
+        && yeniVeri().begenenler.size() == 0 && yeniVeri().durum == 'aktif'
+        && yeniVeri().guncelleme == null && simdiye('olusturma')
+        && yeniVeri().universiteId == universitem() && universitem() != '' && !hesapAdmin(ben())
+        && (yeniVeri().yazar == ''
+          ? (anonimSahibiyim(id) && !anonimYasakliyim())
+          : (yeniVeri().yazar == ben() && yeniVeri().takmaAd == '' && yeniVeri().avatar == ''))
+        && (yeniVeri().grupNo == 0
+          || (grupUyesi(grupVerisi(yeniVeri().grupNo))
+            && grupVerisi(yeniVeri().grupNo).universiteId == universitem()
+            && (yeniVeri().grupDuyurusu == false || grupYonetir(grupVerisi(yeniVeri().grupNo))))));
+      allow update: if aktifHesap() && gecerliGonderi(yeniVeri())
+        && (sahibiDegistiriyor(resource.data, yeniVeri()) || begeniyor(resource.data, yeniVeri())
+          || (degisenAlanlar().hasOnly(['durum']) && resource.data.grupNo != 0
+              && yeniVeri().durum == 'silindi' && grupIcerigiYonetir(resource.data))
+          // Yeterince şikâyet alan gönderi yönetim inceleyene kadar gizlenir
+          || (degisenAlanlar().hasOnly(['durum']) && resource.data.durum == 'aktif'
+              && yeniVeri().durum == 'gizli' && cokSikayetli('gonderi_' + id))
+          || (degisenAlanlar().hasOnly(['durum']) && adminMi()));
+    }
+
+    match /gonderiYorumlari/{id} {
+      function gecerliYorum(y, g) {
+        return y.keys().hasOnly(['no', 'gonderiId', 'yazar', 'takmaAd', 'avatar', 'metin', 'zaman',
+              'ustYorumId', 'durum', 'universiteId', 'gorunurluk', 'grupNo'])
+          && id == 'y' + string(y.no)
+          && y.metin is string && y.metin.size() > 0 && y.metin.size() <= 500
+          && y.durum == 'aktif' && simdiye('zaman')
+          && (y.ustYorumId == null || y.ustYorumId.size() <= 40)
+          && y.universiteId == g.universiteId && y.gorunurluk == g.gorunurluk
+          && y.grupNo == g.grupNo && yayindakiniOkur(g)
+          && (g.grupNo == 0 || grupUyesi(grupVerisi(g.grupNo)));
+      }
+      // Anonim yorumu yalnızca o anonim gönderinin sahibi, aynı takma adla yazabilir
+      function yorumYazari(y, g) {
+        return y.yazar == ''
+          ? (g.yazar == '' && y.takmaAd == g.takmaAd && y.avatar == g.avatar
+              && anonimSahibiyim(id) && anonimSahibiyim(y.gonderiId))
+          : (y.yazar == ben() && y.takmaAd == '' && y.avatar == ''
+              && (g.yazar == '' || g.yazar == ben() || engelYok(g.yazar)));
+      }
+      allow read: if aktifHesap()
+        && (resource.data.yazar == ben()
+          || (yayindakiniOkur(resource.data) && engelsiz(resource.data.yazar)) || adminMi());
+      allow create: if kurulumda('gonderiYorumlari') || (aktifHesap()
+        && universitem() != '' && !hesapAdmin(ben())
+        && gecerliYorum(yeniVeri(), gonderiVerisi(yeniVeri().gonderiId))
+        && yorumYazari(yeniVeri(), gonderiVerisi(yeniVeri().gonderiId)));
+      allow update: if aktifHesap()
+        && ((degisenAlanlar().hasOnly(['durum']) && yeniVeri().durum == 'silindi'
+              && (icerikSahibiyim(resource.data, id)
+                || icerikSahibiyim(gonderiVerisi(resource.data.gonderiId), resource.data.gonderiId)
+                || (resource.data.grupNo != 0 && grupIcerigiYonetir(resource.data))
+                || adminMi()))
+          // Gönderinin görünürlüğü değişince yorumlarınki de ona uydurulur
+          || (degisenAlanlar().hasOnly(['gorunurluk'])
+              && yeniVeri().gorunurluk == gonderiVerisi(resource.data.gonderiId).gorunurluk));
+    }
+
+    // ================= MESAJLAR (lib/modul_h_mesajlar/mesaj_esitlemesi.dart) =================
+
+    // Bu kişiye yazabilir miyim? Engel yoksa ve profili bana açıksa; üniversite yönetimiyle
+    // yazışma profil gizliliğine bağlı değildir.
+    function mesajlasabilir(kisi) {
+      // Bir istekte en çok 10 belgeye bakılabilir: ucuz ve sık olan koşul önce gelir
+      return engelYok(kisi) && (kisiVerisi(kisi).acik == true
+        || universitesi(kisi) == universitesi(ben()) || hesapAdmin(kisi) || adminMi());
+    }
+    function kisiVerisi(uid) {
+      return get(/databases/$(database)/documents/kisiler/$(uid)).data;
+    }
+    function universitesi(uid) {
+      // Doğrulanmamış kişide hata verir: karşılaştırma doğru sayılmaz
+      return get(/databases/$(database)/documents/dogrulamalar/$(uid)).data.universiteId;
+    }
+    function digeri(kisiler) {
+      return kisiler[0] == ben() ? kisiler[1] : kisiler[0];
+    }
+    // Sohbeti yalnızca iki kişisi okur; üniversite yönetimi de okuyamaz
+    match /sohbetler/{id} {
+      function yalnizBenimAnahtarim(eski, yeni) {
+        return yeni.diff(eski).affectedKeys().hasOnly([ben()]);
+      }
+      allow read: if aktifHesap() && ben() in resource.data.kisiler;
+      allow create: if (aktifHesap()
+        && yeniVeri().keys().hasOnly(['no', 'kisiler', 'baslatan', 'olusturma', 'okunan', 'yaziyor'])
+        && yeniVeri().no is int && yeniVeri().kisiler is list && yeniVeri().kisiler.size() == 2
+        && ben() in yeniVeri().kisiler && yeniVeri().kisiler[0] < yeniVeri().kisiler[1]
+        && id == yeniVeri().kisiler[0] + '_' + yeniVeri().kisiler[1]
+        && yeniVeri().baslatan == ben() && simdiye('olusturma')
+        && yeniVeri().okunan.keys().hasOnly([ben()]) && yeniVeri().yaziyor.keys().hasOnly([ben()])
+        && mesajlasabilir(digeri(yeniVeri().kisiler))) || kurulumda('sohbetler');
+      allow update: if aktifHesap() && ben() in resource.data.kisiler
+        && degisenAlanlar().hasOnly(['okunan', 'yaziyor'])
+        && yalnizBenimAnahtarim(resource.data.okunan, yeniVeri().okunan)
+        && yalnizBenimAnahtarim(resource.data.yaziyor, yeniVeri().yaziyor)
+        && yeniVeri().okunan.get(ben(), 0) is int
+        && yeniVeri().yaziyor.get(ben(), request.time) is timestamp;
+    }
+    // Gönderilen mesaj değiştirilemez ve silinemez
+    match /mesajlar/{id} {
+      function sohbeti(sohbetId) {
+        return get(/databases/$(database)/documents/sohbetler/$(sohbetId)).data;
+      }
+      allow read: if aktifHesap() && ben() in resource.data.kisiler;
+      allow create: if (aktifHesap()
+        && yeniVeri().keys().hasOnly(['sohbetId', 'kisiler', 'gonderen', 'metin', 'gorsel', 'zaman'])
+        && yeniVeri().gonderen == ben() && ben() in yeniVeri().kisiler
+        && yeniVeri().metin is string && yeniVeri().metin.size() <= 1000
+        && (yeniVeri().gorsel in ['Kamera', 'Galeri'] || fotografYolu(yeniVeri().gorsel)
+          || (yeniVeri().gorsel == null && yeniVeri().metin.size() > 0))
+        && simdiye('zaman') && yeniVeri().zaman > request.time - duration.value(1, 'd')
+        && yeniVeri().kisiler == sohbeti(yeniVeri().sohbetId).kisiler
+        && mesajlasabilir(digeri(yeniVeri().kisiler))) || kurulumda('mesajlar');
+    }
+
+    // ================= FOTOĞRAFLAR (lib/ortak/fotograf.dart) =================
+    // Küçültülmüş fotoğrafın kendisi. Liste alınamaz: yalnızca adresini bilen açabilir.
+    // Mesaj fotoğrafında 'kisiler' vardır; onu yalnızca sohbetin iki kişisi okur.
+    match /fotograflar/{id} {
+      allow get: if aktifHesap()
+        && (!('kisiler' in resource.data) || ben() in resource.data.kisiler);
+      allow create: if aktifHesap() && id.matches('[A-Za-z0-9]{20}')
+        && yeniVeri().keys().hasOnly(['sahip', 'veri', 'kisiler', 'olusturma'])
+        && yeniVeri().sahip == ben() && yeniVeri().olusturma == request.time
+        && yeniVeri().veri is bytes && yeniVeri().veri.size() > 0
+        && yeniVeri().veri.size() <= 900000
+        && (!('kisiler' in yeniVeri()) || (yeniVeri().kisiler is list
+          && yeniVeri().kisiler.size() == 2 && ben() in yeniVeri().kisiler));
+      allow delete: if aktifHesap() && (resource.data.sahip == ben() || adminMi());
+    }
+
+    // ============ HİKÂYELER VE ŞU AN (lib/modul_p_hikayeler/hikaye_esitlemesi.dart) ============
+
+    function gorselYolu(g) {
+      return g == null || (g is string && g.size() <= 200);
+    }
+    match /hikayeler/{no} {
+      allow read: if aktifHesap()
+        && (engelsiz(resource.data.yazar) || resource.data.yazar == ben() || adminMi());
+      allow create: if kurulumda('hikayeler') || (aktifHesap() && !hesapAdmin(ben())
+        && yeniVeri().keys().hasOnly(['no', 'yazar', 'tur', 'gorsel', 'metin', 'zemin', 'olusturma',
+            'bitis'])
+        && no == string(yeniVeri().no) && yeniVeri().yazar == ben()
+        && yeniVeri().tur in ['foto', 'video', 'yazi'] && gorselYolu(yeniVeri().gorsel)
+        && yeniVeri().metin is string && yeniVeri().metin.size() <= 200 && yeniVeri().zemin is int
+        && (yeniVeri().tur == 'yazi' ? yeniVeri().metin.size() > 0 : yeniVeri().gorsel != null)
+        && simdiye('olusturma')
+        && yeniVeri().bitis == yeniVeri().olusturma + duration.value(24, 'h'));
+      allow delete: if aktifHesap() && (resource.data.yazar == ben() || adminMi());
+    }
+    // Kimin gördüğünü ve tepkileri yalnızca hikâye sahibi ile o kişinin kendisi görür
+    function hikayeBagi(v) {
+      let h = get(/databases/$(database)/documents/hikayeler/$(string(v.hikayeNo))).data;
+      return v.kisi == ben() && v.sahip == h.yazar && h.yazar != ben() && h.bitis > request.time
+        && v.gun is string && v.gun.size() == 10 && engelYok(h.yazar);
+    }
+    match /hikayeGorulmeleri/{id} {
+      allow read, delete: if aktifHesap()
+        && (resource.data.kisi == ben() || resource.data.sahip == ben());
+      allow create, update: if kurulumda('hikayeGorulmeleri') || (aktifHesap()
+        && yeniVeri().keys().hasOnly(['hikayeNo', 'sahip', 'kisi', 'emoji', 'gun'])
+        && id == string(yeniVeri().hikayeNo) + '_' + ben()
+        && yeniVeri().emoji in ['', '❤️', '😂', '😮', '👏', '🔥', '😢'] && hikayeBagi(yeniVeri()));
+    }
+    match /hikayeYanitlari/{id} {
+      allow read: if aktifHesap() && (resource.data.kisi == ben() || resource.data.sahip == ben());
+      allow create: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['hikayeNo', 'sahip', 'kisi', 'metin', 'zaman', 'gun'])
+        && yeniVeri().metin is string && yeniVeri().metin.size() > 0
+        && yeniVeri().metin.size() <= 300 && simdiye('zaman') && hikayeBagi(yeniVeri());
+    }
+    match /aktiviteler/{no} {
+      allow read: if aktifHesap()
+        && (engelsiz(resource.data.yazar) || resource.data.yazar == ben() || adminMi());
+      allow create: if kurulumda('aktiviteler') || (aktifHesap() && !hesapAdmin(ben())
+        && yeniVeri().keys().hasOnly(['no', 'yazar', 'kategori', 'metin', 'konum', 'gorsel',
+            'olusturma', 'katilanlar'])
+        && no == string(yeniVeri().no) && yeniVeri().yazar == ben()
+        && yaziMi(yeniVeri(), 'kategori', 40) && yaziMi(yeniVeri(), 'konum', 60)
+        && yaziMi(yeniVeri(), 'metin', 140) && gorselYolu(yeniVeri().gorsel)
+        && yeniVeri().katilanlar.size() == 0 && simdiye('olusturma'));
+      allow update: if aktifHesap() && degisenAlanlar().hasOnly(['katilanlar'])
+        && yalnizKendim(resource.data.katilanlar, yeniVeri().katilanlar)
+        && resource.data.yazar != ben() && !hesapAdmin(ben())
+        && resource.data.olusturma > request.time - duration.value(4, 'h')
+        && engelYok(resource.data.yazar);
+      allow delete: if aktifHesap() && (resource.data.yazar == ben() || adminMi());
+    }
+
+    // Paylaşımın grup sohbeti: yalnızca sahibi ve katılanlar okur ve yazar (yönetim okuyamaz).
+    // Paylaşım silinince ya da süresi dolunca kapanır; okumadaki 15 dk pay cihaz saatleri için.
+    match /suAnMesajlari/{id} {
+      function sohbette(no, dakika) {
+        let a = get(/databases/$(database)/documents/aktiviteler/$(string(no))).data;
+        return a.olusturma > request.time - duration.value(dakika, 'm')
+          && (a.yazar == ben() || (ben() in a.katilanlar && engelsiz(a.yazar)));
+      }
+      allow read: if aktifHesap() && sohbette(resource.data.aktiviteNo, 255);
+      allow create: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['aktiviteNo', 'gonderen', 'metin', 'zaman'])
+        && yeniVeri().aktiviteNo is int && yeniVeri().gonderen == ben()
+        && yeniVeri().metin is string && yeniVeri().metin.size() > 0
+        && yeniVeri().metin.size() <= 500
+        && simdiye('zaman') && yeniVeri().zaman > request.time - duration.value(1, 'h')
+        && sohbette(yeniVeri().aktiviteNo, 240);
+    }
+
+    // ============ KAYIP EŞYA VE KAYDEDİLEN KAMPANYALAR ============
+
+    match /kayipEsyalar/{id} {
+      function gecerliDuyuru(e) {
+        return e.keys().hasOnly(['tur', 'kategori', 'baslik', 'aciklama', 'konum', 'tarih',
+              'fotograf', 'durum', 'paylasan'])
+          && e.tur in ['Kayıp', 'Bulundu'] && e.durum in ['Aktif', 'Sahibine ulaştı']
+          && e.baslik is string && e.baslik.size() > 0 && e.baslik.size() <= 120
+          && yaziMi(e, 'aciklama', 1000) && yaziMi(e, 'konum', 120) && yaziMi(e, 'kategori', 40)
+          && gorselYolu(e.fotograf) && e.tarih is timestamp;
+      }
+      allow read: if aktifHesap();
+      allow create: if kurulumda('kayipEsyalar') || (aktifHesap() && gecerliDuyuru(yeniVeri())
+        && yeniVeri().paylasan == ben());
+      allow update: if aktifHesap() && gecerliDuyuru(yeniVeri()) && resource.data.paylasan == ben()
+        && yeniVeri().paylasan == ben();
+      allow delete: if aktifHesap() && (resource.data.paylasan == ben() || adminMi());
+    }
+    match /kampanyaKayitlari/{uid} {
+      allow read, delete: if aktifHesap() && resource.data.kisi == ben();
+      allow create, update: if kendisi(uid) && aktifHesap()
+        && yeniVeri().keys().hasOnly(['kisi', 'kampanyalar']) && yeniVeri().kisi == uid
+        && yeniVeri().kampanyalar is list && yeniVeri().kampanyalar.size() <= 200;
+    }
+
+    // ================= ÖĞRENCİ PAZARI (lib/modul_m_pazar/pazar_esitlemesi.dart) =================
+
+    // Bu içeriği en az üç kişi şikâyet etti mi?
+    function cokSikayetli(hedef) {
+      let yol = /databases/$(database)/documents/sikayetSayilari/$(hedef);
+      return exists(yol) && get(yol).data.kisiler.size() >= 3;
+    }
+    match /pazarIlanlari/{id} {
+      function yayinda(d) {
+        return d in ['Satışta', 'Rezerve', 'Satıldı'];
+      }
+      function gecerliIlan(i) {
+        return i.keys().hasOnly(['no', 'baslik', 'aciklama', 'kategori', 'fiyat', 'teslimYeri',
+              'fotograf', 'durum', 'satici', 'universiteId', 'olusturma', 'guncelleme',
+              'incelemeOncesiDurum'])
+          && i.no is int && id == 'ilan-' + string(i.no)
+          && i.baslik is string && i.baslik.size() >= 3 && i.baslik.size() <= 80
+          && i.aciklama is string && i.aciklama.size() >= 10 && i.aciklama.size() <= 1000
+          && i.fiyat is int && i.fiyat >= 0 && i.fiyat <= 100000
+          && yaziMi(i, 'kategori', 40) && yaziMi(i, 'teslimYeri', 100) && gorselYolu(i.fotograf);
+      }
+      function sahibiDegistiriyor(e, y) {
+        return e.satici == ben() && ((yayinda(e.durum)
+              && degisenAlanlar().hasOnly(['baslik', 'aciklama', 'kategori', 'fiyat', 'teslimYeri',
+                  'fotograf', 'durum', 'guncelleme'])
+              && (yayinda(y.durum) || y.durum == 'Kaldırıldı'))
+          || (e.durum == 'İncelemede' && y.durum == 'Kaldırıldı'
+              && degisenAlanlar().hasOnly(['durum', 'guncelleme'])));
+      }
+      allow read: if aktifHesap() && (resource.data.satici == ben()
+        || (yayinda(resource.data.durum) && resource.data.universiteId == universitem()
+            && universitem() != '' && engelsiz(resource.data.satici))
+        || adminMi());
+      allow create: if kurulumda('pazarIlanlari') || (aktifHesap() && gecerliIlan(yeniVeri())
+        && yeniVeri().satici == ben() && !hesapAdmin(ben()) && yeniVeri().durum == 'Satışta'
+        && yeniVeri().incelemeOncesiDurum == null && simdiye('olusturma')
+        && yeniVeri().universiteId == universitem() && universitem() != '');
+      allow update: if aktifHesap() && gecerliIlan(yeniVeri())
+        && (sahibiDegistiriyor(resource.data, yeniVeri())
+          || (degisenAlanlar().hasOnly(['durum', 'incelemeOncesiDurum'])
+              && yayinda(resource.data.durum) && yeniVeri().durum == 'İncelemede'
+              && yeniVeri().incelemeOncesiDurum == resource.data.durum
+              && cokSikayetli('ilan_' + id))
+          || (degisenAlanlar().hasOnly(['durum', 'incelemeOncesiDurum', 'guncelleme'])
+              && adminMi()));
+    }
+
+    // ============ DERS ARKADAŞI (lib/modul_n_ders_arkadasi/ders_esitlemesi.dart) ============
+
+    match /dersIlanlari/{id} {
+      function gecerliDers(i) {
+        return i.keys().hasOnly(['no', 'sahip', 'universiteId', 'fakulte', 'bolum', 'dersAdi',
+              'dersKodu', 'sinif', 'calismaTercihi', 'aciklama', 'kontenjan', 'katilimcilar',
+              'grupNo', 'aktif', 'olusturma'])
+          && i.no is int && id == 'ders-' + string(i.no)
+          && i.dersAdi is string && i.dersAdi.size() >= 2 && i.dersAdi.size() <= 80
+          && yaziMi(i, 'dersKodu', 12) && yaziMi(i, 'fakulte', 80) && yaziMi(i, 'bolum', 80)
+          && yaziMi(i, 'sinif', 30) && yaziMi(i, 'calismaTercihi', 30) && yaziMi(i, 'aciklama', 500)
+          && i.kontenjan is int && i.kontenjan >= 2 && i.kontenjan <= 20
+          && i.katilimcilar.size() < i.kontenjan && i.aktif is bool
+          && (i.grupNo == null || i.grupNo is int);
+      }
+      function istekVar(no, uid) {
+        return exists(/databases/$(database)/documents/dersIstekleri/$(string(no) + '_' + uid));
+      }
+      // Sahip yalnızca istek göndermiş kişileri ekler (bir seferde en çok üç)
+      function istekleriKabul(no, e, y) {
+        let ek = y.size() - e.size();
+        return ek >= 1 && ek <= 3 && y.hasAll(e) && istekVar(no, y[y.size() - 1])
+          && (ek < 2 || istekVar(no, y[y.size() - 2])) && (ek < 3 || istekVar(no, y[y.size() - 3]));
+      }
+      allow read: if aktifHesap() && (resource.data.sahip == ben()
+        || ben() in resource.data.katilimcilar
+        || (resource.data.aktif == true && resource.data.universiteId == universitem()
+            && universitem() != '' && engelsiz(resource.data.sahip))
+        || adminMi());
+      allow create: if kurulumda('dersIlanlari') || (aktifHesap() && gecerliDers(yeniVeri())
+        && yeniVeri().sahip == ben() && !hesapAdmin(ben()) && yeniVeri().aktif == true
+        && yeniVeri().katilimcilar.size() == 0 && simdiye('olusturma')
+        && yeniVeri().universiteId == universitem() && universitem() != '');
+      allow update: if aktifHesap() && gecerliDers(yeniVeri())
+        && ((resource.data.sahip == ben() && resource.data.aktif == true
+              && degisenAlanlar().hasOnly(['fakulte', 'bolum', 'dersAdi', 'dersKodu', 'sinif',
+                  'calismaTercihi', 'aciklama', 'kontenjan', 'grupNo', 'aktif', 'katilimcilar'])
+              && (yeniVeri().katilimcilar == resource.data.katilimcilar
+                || istekleriKabul(resource.data.no, resource.data.katilimcilar,
+                    yeniVeri().katilimcilar)))
+          || (degisenAlanlar().hasOnly(['katilimcilar']) && ben() in resource.data.katilimcilar
+              && yalnizKendim(resource.data.katilimcilar, yeniVeri().katilimcilar))
+          || (degisenAlanlar().hasOnly(['aktif']) && yeniVeri().aktif == false && adminMi()));
+    }
+    match /dersIstekleri/{id} {
+      function ilani(no) {
+        return get(/databases/$(database)/documents/dersIlanlari/$('ders-' + string(no))).data;
+      }
+      allow read, delete: if aktifHesap()
+        && (resource.data.kisi == ben() || resource.data.sahip == ben() || adminMi());
+      allow create: if aktifHesap() && !hesapAdmin(ben())
+        && yeniVeri().keys().hasOnly(['dersNo', 'sahip', 'kisi', 'mesaj', 'zaman'])
+        && yeniVeri().kisi == ben() && id == string(yeniVeri().dersNo) + '_' + ben()
+        && yeniVeri().mesaj is string && yeniVeri().mesaj.size() <= 200 && simdiye('zaman')
+        && ilani(yeniVeri().dersNo).aktif == true && ilani(yeniVeri().dersNo).sahip != ben()
+        && ilani(yeniVeri().dersNo).sahip == yeniVeri().sahip
+        && ilani(yeniVeri().dersNo).universiteId == universitem()
+        && !(ben() in ilani(yeniVeri().dersNo).katilimcilar) && engelYok(yeniVeri().sahip);
+    }
+
+    // ============ ŞİKÂYETLER VE YÖNETİM KAYITLARI (modul_o_yonetim/sikayet_esitlemesi.dart) ============
+
+    match /sikayetler/{id} {
+      allow read: if aktifHesap() && (resource.data.bildiren == ben() || adminMi());
+      allow create: if aktifHesap() && !hesapAdmin(ben())
+        && yeniVeri().keys().hasOnly(['no', 'hedefTuru', 'hedefId', 'hedefKisi', 'bildiren', 'neden',
+            'aciklama', 'zaman', 'kanit', 'durum'])
+        && yeniVeri().hedefTuru in ['gonderi', 'yorum', 'kullanici', 'sohbet', 'ilan',
+            'dersIlani', 'hikaye', 'suAn']
+        && yeniVeri().hedefId is string && yeniVeri().hedefId.size() <= 60
+        && id == yeniVeri().hedefTuru + '_' + yeniVeri().hedefId + '_' + ben()
+        && yeniVeri().bildiren == ben() && yeniVeri().hedefId != ben() && yeniVeri().hedefKisi != ben()
+        && yaziMi(yeniVeri(), 'neden', 40) && yaziMi(yeniVeri(), 'aciklama', 300)
+        && yaziMi(yeniVeri(), 'hedefKisi', 60) && simdiye('zaman')
+        && yeniVeri().kanit is list && yeniVeri().kanit.size() <= 10
+        && yeniVeri().durum == 'Bekliyor';
+      allow update: if yonetim() && degisenAlanlar().hasOnly(['durum']);
+    }
+    match /sikayetSayilari/{hedef} {
+      function sikayetEttim() {
+        return exists(/databases/$(database)/documents/sikayetler/$(hedef + '_' + ben()));
+      }
+      allow read, delete: if yonetim();
+      allow create: if aktifHesap() && yeniVeri().keys().hasOnly(['kisiler'])
+        && yeniVeri().kisiler == [ben()] && sikayetEttim();
+      allow update: if aktifHesap() && degisenAlanlar().hasOnly(['kisiler'])
+        && !(ben() in resource.data.kisiler)
+        && yalnizKendim(resource.data.kisiler, yeniVeri().kisiler) && sikayetEttim();
+    }
+    // Kayıtlar değiştirilemez ve silinemez
+    match /yonetimKayitlari/{id} {
+      allow read: if yonetim();
+      allow create: if aktifHesap()
+        && yeniVeri().keys().hasOnly(['alan', 'yapan', 'yapanAd', 'islem', 'ayrinti', 'tarih'])
+        && ((yeniVeri().yapan == ben() && yeniVeri().yapanAd == request.auth.token.name)
+          || (yeniVeri().yapan == '' && yeniVeri().yapanAd == 'Giriş yapılmamış'))
+        && yaziMi(yeniVeri(), 'alan', 80) && yaziMi(yeniVeri(), 'islem', 80)
+        && yaziMi(yeniVeri(), 'ayrinti', 600) && simdiye('tarih');
+    }
+  }
+}

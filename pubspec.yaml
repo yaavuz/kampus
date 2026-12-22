@@ -1,0 +1,66 @@
+name: kampus360
+description: "Kampüs360 - kulüpler, etkinlikler ve duyurular tek yerde"
+# Paket pub.dev'e yanlışlıkla yüklenmesin diye
+publish_to: 'none'
+
+# Uygulama sürümü: 1.0.0 = sürüm adı, +1 = sürüm numarası
+version: 1.0.0+1
+
+# Hangi Dart sürümleriyle çalışır? Geniş bir aralık verdik ki
+# öğretmenin bilgisayarındaki Flutter sürümü biraz eski olsa da proje açılsın.
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+# Uygulamanın kullandığı paketler.
+# phosphor_flutter: alt menüdeki Phosphor ikonları (MIT lisanslı).
+dependencies:
+  cloud_firestore: ^7.3.0
+  firebase_auth: ^7.2.0
+  firebase_core: ^5.3.0
+  flutter:
+    sdk: flutter
+  image_picker: ^1.2.4
+  phosphor_flutter: ^2.1.0
+  shared_preferences: ^2.5.6
+  video_player: ^2.14.1
+
+# Sadece geliştirme ve test sırasında kullanılan paketler
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  # Kod yazım kurallarını kontrol eden paket (flutter analyze bunu kullanır)
+  flutter_lints: ">=4.0.0 <7.0.0"
+
+flutter:
+  # Material ikonlarını (Icons.home, Icons.search ...) kullanabilmek için
+  uses-material-design: true
+
+  # Görseller (giriş ekranındaki Kampüs360 logosu)
+  assets:
+    - assets/images/kampus360_logo.webp
+    - assets/images/kapaklar/
+    - assets/video/giris_arka_plan.mp4
+    - assets/video/giris_poster.jpg
+    - assets/video/giris_arka_plan_dikey.mp4
+    - assets/video/giris_poster_dikey.jpg
+
+  # Metin yazı tipi Inter, başlık yazı tipi Bricolage Grotesque (ikisi de açık kaynak,
+  # SIL Open Font License; lisanslar: assets/fonts/OFL.txt ve BricolageGrotesque-OFL.txt). Hangi kalınlığın hangi dosyadan
+  # geleceği burada belirtilir; ayar lib/ortak/tema.dart içindedir.
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+    - family: BricolageGrotesque
+      fonts:
+        - asset: assets/fonts/BricolageGrotesque-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/BricolageGrotesque-Bold.ttf
+          weight: 700

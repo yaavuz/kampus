@@ -1,0 +1,193 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "gonderiler",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "gorunurluk",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "gonderiler",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "universiteId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "gonderiler",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "gonderiYorumlari",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "gorunurluk",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "gonderiYorumlari",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "universiteId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "gonderiYorumlari",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "grupNo",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "hikayeler",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "bitis",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "aktiviteler",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "olusturma",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "yazar",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "pazarIlanlari",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "durum",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "universiteId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "satici",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "dersIlanlari",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "aktif",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "universiteId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "sahip",
+          "order": "ASCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}
